@@ -27,7 +27,21 @@ add_executable(NesoraFuruVoiceMaker WIN32
     src/NesoraLayout/SourceEditor.cpp
     src/NesoraLayout/VoiceEditor.cpp
     src/NesoraLayout/NesoraMainFrame.cpp)
+# The entry point allocates the frame. Keep both objects in sync even if
+# Ninja cannot parse localized MSVC /showIncludes messages.
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+    set_property(SOURCE src/NesoraFuru.cpp src/NesoraLayout/NesoraMainFrame.cpp APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/NesoraLayout/NesoraMainFrame.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/MakerLink.h")
+endif()
 target_include_directories(NesoraFuruVoiceMaker PRIVATE lib)
+# The bundled legacy submodule still supplies the standalone HTS worker.
+set(NESORA_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../NesoraFuru" CACHE PATH "Rule-enabled NesoraFuru source")
+if(EXISTS "${NESORA_SOURCE}/src/NesoraCAPI.h" AND EXISTS "${NESORA_SOURCE}/src/NesoraWave.h")
+    target_include_directories(NesoraFuruVoiceMaker PRIVATE "${NESORA_SOURCE}/src")
+    target_compile_definitions(NesoraFuruVoiceMaker PRIVATE NESORA_LINKED_PREVIEW)
+else()
+    message(WARNING "Set NESORA_SOURCE to enable linked ProsodyMaker previews.")
+endif()
 target_compile_features(NesoraFuruVoiceMaker PRIVATE cxx_std_17)
 target_link_libraries(NesoraFuruVoiceMaker PRIVATE wx::core wx::base)
 

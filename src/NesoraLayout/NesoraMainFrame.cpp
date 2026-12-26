@@ -6,7 +6,9 @@
 #include "VoiceEditor.h"
 #include "../VoiceDocument.h"
 
+#include <filesystem>
 #include <wx/anybutton.h>
+#include <wx/choicdlg.h>
 #include <wx/dirdlg.h>
 #include <wx/file.h>
 #include <wx/filename.h>
@@ -16,10 +18,21 @@
 
 namespace {
 const wxString appTitle = wxS("音諳ふる 声制作器");
+namespace fs = std::filesystem;
+
+wxString VoiceTitle(const wxString& directory, const wxString& name, bool dirty)
+{
+    const auto dir = fs::u8path(directory.utf8_string());
+    const auto parent = dir.parent_path();
+    auto label = name;
+    if (parent.filename() == "voices" && parent.parent_path().parent_path().filename() == "voices")
+        label += wxS("　/　") + wxString::FromUTF8(dir.filename().u8string());
+    return label + (dirty ? wxS(" * — ") : wxS(" — ")) + appTitle;
+}
 }
 
 NesoraFuruMainFrame::NesoraFuruMainFrame()
-    : wxFrame(nullptr, wxID_ANY, appTitle)
+    : wxFrame(nullptr, wxID_ANY, appTitle), linkTimer_(this)
 {
     auto* file = new wxMenu;
     file->Append(wxID_OPEN, wxS("声のフォルダーを開く…\tCtrl+O"));
@@ -67,7 +80,20 @@ NesoraFuruMainFrame::NesoraFuruMainFrame()
     auto* preview = new wxStaticBoxSizer(wxVERTICAL, panel, wxS("声の試聴"));
     auto* row = new wxBoxSizer(wxHORIZONTAL);
     aquesInput_ = new wxCheckBox(preview->GetStaticBox(), wxID_ANY, wxS("AquesTalk 記法"));
-    preview->Add(aquesInput_, 0, wxLEFT | wxTOP, FromDIP(6));
+    auto* options = new wxBoxSizer(wxHORIZONTAL);
+    options->Add(aquesInput_, 0, wxALIGN_CENTER_VERTICAL);
+    share_ = new wxCheckBox(preview->GetStaticBox(), wxID_ANY, wxS("制作器と連携"), wxDefaultPosition, FromDIP(wxSize(190, -1)));
+    share_->SetToolTip(wxS("韻律制作器で同じ話し方を開くと、保存前の声と韻律を両方で試聴できます。"));
+#if defined(__WXMSW__) && defined(NESORA_LINKED_PREVIEW)
+    share_->SetValue(true);
+#else
+    share_->Disable();
+#endif
+    options->Add(share_, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(18));
+    preview->Add(options, 0, wxLEFT | wxTOP, FromDIP(6));
+    share_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { UpdateLink(); });
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { UpdateLink(); }, linkTimer_.GetId());
+    linkTimer_.Start(180);
     previewText_ = new wxTextCtrl(preview->GetStaticBox(), wxID_ANY, wxS("こんにちは。音諳です。"),
                                   wxDefaultPosition, FromDIP(wxSize(-1, 58)), wxTE_MULTILINE | wxTE_RICH2);
     previewText_->SetName(wxS("試聴する文章"));
@@ -109,23 +135,49 @@ NesoraFuruMainFrame::NesoraFuruMainFrame()
 
 void NesoraFuruMainFrame::OnOpen(wxCommandEvent&)
 {
-    wxDirDialog dialog(this, wxS("voice.json があるフォルダーを選択"), directory_,
+    wxDirDialog dialog(this, wxS("キャラクターまたは話し方のフォルダーを選択"), directory_,
                        wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
     if (dialog.ShowModal() != wxID_OK)
         return;
-    if (!ConfirmChanges()) return;
+    OpenVoice(dialog.GetPath());
+}
 
+void NesoraFuruMainFrame::OpenVoice(const wxString& path)
+{
     VoiceDocument voice;
+    fs::path directory;
     try {
-        voice = ReadVoiceDirectory(std::filesystem::u8path(dialog.GetPath().ToStdString(wxConvUTF8)));
+        directory = fs::absolute(fs::u8path(path.utf8_string())).lexically_normal();
+        if (directory.filename().empty()) directory = directory.parent_path();
+        if (directory.filename() == "voice.json" && fs::is_regular_file(directory))
+            directory = directory.parent_path();
+        if (!fs::is_regular_file(directory / "voice.json") && fs::is_directory(directory / "voices")) {
+            wxArrayString choices;
+            for (const auto& style : fs::directory_iterator(directory / "voices")) {
+                std::error_code ec;
+                if (fs::is_regular_file(style.path() / "voice.json", ec))
+                    choices.Add(wxString::FromUTF8(style.path().filename().u8string()));
+            }
+            if (choices.empty()) throw std::runtime_error("voices の中に話し方が見つかりません。");
+            choices.Sort();
+            wxSingleChoiceDialog pick(this, wxS("編集する話し方を選んでください。"),
+                                      wxString::FromUTF8(directory.filename().u8string()), choices);
+            const auto standard = choices.Index("default");
+            pick.SetSelection(standard == wxNOT_FOUND ? 0 : standard);
+            if (choices.size() > 1 && pick.ShowModal() != wxID_OK) return;
+            directory /= "voices";
+            directory /= fs::u8path((choices.size() == 1 ? choices[0] : pick.GetStringSelection()).utf8_string());
+        }
+        if (!ConfirmChanges()) return;
+        voice = ReadVoiceDirectory(directory);
     } catch (const std::exception& error) {
-        wxMessageBox(wxString::FromUTF8(error.what()) + "\n\n" + dialog.GetPath(),
+        wxMessageBox(wxString::FromUTF8(error.what()) + "\n\n" + path,
                      wxS("声を読み込めません"), wxOK | wxICON_ERROR, this);
         return;
     }
 
     StopPreview();
-    directory_ = dialog.GetPath();
+    directory_ = wxString::FromUTF8(directory.u8string());
     data_ = nlohmann::ordered_json::parse(voice.json);
     savedJson_ = voice.json;
     dirty_ = false;
@@ -133,6 +185,7 @@ void NesoraFuruMainFrame::OnOpen(wxCommandEvent&)
     GetMenuBar()->Enable(wxID_SAVEAS, true);
     editor_->Reload();
     editor_->Enable();
+    UpdateLink();
     UpdatePreviewButton();
     DisplayVoice(voice);
     tabs_->SetSelection(tabs_->FindPage(overview_));
@@ -143,7 +196,7 @@ void NesoraFuruMainFrame::DisplayVoice(const VoiceDocument& voice)
 {
     const auto name = wxString::FromUTF8(voice.name);
     heading_->SetLabelText(name);
-    SetTitle(name + (dirty_ ? wxS(" * — ") : wxS(" — ")) + appTitle);
+    SetTitle(VoiceTitle(directory_, name, dirty_));
 
     overview_->Freeze();
     overview_->Clear();
@@ -216,7 +269,7 @@ void NesoraFuruMainFrame::MarkEdited()
     dirty_ = dirty;
     heading_->SetLabelText(name);
     heading_->GetParent()->Layout();
-    SetTitle(name + (dirty_ ? wxS(" * — ") : wxS(" — ")) + appTitle);
+    SetTitle(VoiceTitle(directory_, name, dirty_));
 }
 
 bool NesoraFuruMainFrame::SaveVoice(bool saveAs)
@@ -224,9 +277,17 @@ bool NesoraFuruMainFrame::SaveVoice(bool saveAs)
     if (directory_.empty() || !editor_->FinishEditing()) return false;
     wxString destination = directory_;
     if (saveAs) {
-        wxDirDialog dialog(this, wxS("voice.json の保存先フォルダーを選択または作成"), directory_);
+        wxDirDialog dialog(this, wxS("保存する話し方のフォルダーを選択または作成（キャラクター内の voices の下）"), directory_);
         if (dialog.ShowModal() != wxID_OK) return false;
         destination = dialog.GetPath();
+        const auto dest = fs::u8path(destination.utf8_string());
+        std::error_code ec;
+        if (!fs::is_regular_file(dest / "voice.json", ec) &&
+            (fs::is_directory(dest / "voices", ec) || dest.filename() == "voices")) {
+            wxMessageBox(wxS("voices の中に話し方ごとのフォルダーを作り、そのフォルダーを選んでください。"),
+                         wxS("保存先の確認"), wxOK | wxICON_INFORMATION, this);
+            return false;
+        }
     }
     const wxFileName target(destination, "voice.json");
     const bool sameFile = target.SameAs(wxFileName(directory_, "voice.json"));
@@ -245,6 +306,7 @@ bool NesoraFuruMainFrame::SaveVoice(bool saveAs)
         if (!file.IsOpened() || !file.Write(wxString::FromUTF8(voice.json) + "\n", wxConvUTF8) || !file.Commit())
             throw std::runtime_error("voice.json に書き込めません。フォルダーの書き込み権限を確認してください。");
         directory_ = destination;
+        UpdateLink();
         savedJson_ = voice.json;
         dirty_ = false;
         DisplayVoice(voice);
@@ -267,8 +329,16 @@ bool NesoraFuruMainFrame::ConfirmChanges()
     return answer == wxID_NO || (answer == wxID_YES && SaveVoice());
 }
 
+void NesoraFuruMainFrame::UpdateLink()
+{
+    const auto folder = share_->IsChecked() ? fs::u8path(directory_.utf8_string()) : fs::path{};
+    // Includes the uncommitted abstract controls, plus undo/redo and resets.
+    ShowLinkState(share_, link_.Exchange(folder, folder.empty() ? std::string{} : editor_->PreviewVoice().dump()));
+}
+
 NesoraFuruMainFrame::~NesoraFuruMainFrame()
 {
+    linkTimer_.Stop();
     StopPreview();
 }
 
@@ -296,7 +366,25 @@ void NesoraFuruMainFrame::Preview(const nlohmann::ordered_json& voice)
     }
     if (!editor_->FinishEditing()) return;
     StopPreview();
+    UpdateLink();
     wxString error;
+    wxString rulesPath;
+    wxString adjust;
+    if (!link_.Peer().empty()) {
+        try {
+            const auto shared = nlohmann::ordered_json::parse(link_.Peer());
+            adjust = shared.at("adjust").get<bool>() ? "1" : "0";
+            const auto bytes = shared.at("rules").dump();
+            wxFile rules;
+            rulesPath = wxFileName::CreateTempFileName("nesora-rules-", &rules);
+            if (rulesPath.empty() || rules.Write(bytes.data(), bytes.size()) != bytes.size() || !rules.Close())
+                throw std::runtime_error("韻律の一時ファイルを作成できません。");
+        } catch (const std::exception& e) {
+            if (!rulesPath.empty()) wxRemoveFile(rulesPath);
+            wxMessageBox(wxString::FromUTF8(e.what()), wxS("韻律を受け取れません"), wxOK | wxICON_ERROR, this);
+            return;
+        }
+    }
     wxFile script;
     const wxString input = wxFileName::CreateTempFileName("nesora-text-", &script);
     wxFile draft;
@@ -309,7 +397,8 @@ void NesoraFuruMainFrame::Preview(const nlohmann::ordered_json& voice)
     } else {
         const wxString exe = wxStandardPaths::Get().GetExecutablePath();
         const wchar_t* args[] = {exe.wc_str(), aquesInput_->IsChecked() ? L"--synthesize-aques-preview" : L"--synthesize-preview", directory_.wc_str(),
-                                 input.wc_str(), previewWave_.wc_str(), snapshot.wc_str(), nullptr};
+                                 input.wc_str(), previewWave_.wc_str(), snapshot.wc_str(),
+                                 rulesPath.empty() ? nullptr : rulesPath.wc_str(), adjust.wc_str(), nullptr};
         SetStatusText(wxS("音声を合成しています…"));
         GetStatusBar()->Update();
         const long status = wxExecute(args, wxEXEC_SYNC | wxEXEC_HIDE_CONSOLE);
@@ -331,6 +420,7 @@ void NesoraFuruMainFrame::Preview(const nlohmann::ordered_json& voice)
         wxRemoveFile(input);
     if (draft.IsOpened()) draft.Close();
     if (!snapshot.empty()) wxRemoveFile(snapshot);
+    if (!rulesPath.empty()) wxRemoveFile(rulesPath);
     SetStatusText(directory_);
     if (!error.empty()) {
         StopPreview();

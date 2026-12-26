@@ -5,6 +5,7 @@
 
 #include <wx/wx.h>
 #include "../VoiceDocument.h"
+#include "../MakerLink.h"
 
 class wxNotebook;
 class VoiceEditor;
@@ -13,6 +14,7 @@ class NesoraFuruMainFrame : public wxFrame {
 public:
     NesoraFuruMainFrame();
     ~NesoraFuruMainFrame() override;
+    void OpenVoice(const wxString& path);
 
 private:
     void StepHistory(bool redo);
@@ -36,7 +38,10 @@ private:
     wxTextCtrl* overview_;
     wxTextCtrl* json_;
     wxTextCtrl* previewText_;
-    wxCheckBox* aquesInput_;
+    wxCheckBox *aquesInput_, *share_;
+    MakerLink link_{MakerLink::Side::Voice};
+    wxTimer linkTimer_;
+    void UpdateLink();
     wxString alternatePreviewText_ = wxS("アメ'ガ/フル。");
     wxButton* previewButton_;
     wxString previewWave_;
